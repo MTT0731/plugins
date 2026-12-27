@@ -10,6 +10,7 @@
 
 #![allow(dead_code)]
 
+use rayon::prelude::*;
 use std::sync::OnceLock;
 
 /// Windows scRGB reference white luminance (1.0 in `R16G16B16A16_FLOAT` = 80 nits).
@@ -312,6 +313,16 @@ fn sanitize_hdr_channel(v: f32) -> f32 {
 /// RGB values (`1.0` = SDR paper white, `> 1.0` = HDR highlights) and encodes to opaque sRGB BGRA8.
 #[inline]
 pub fn tonemap_linear_rgb_to_srgb_bgra(r: f32, g: f32, b: f32) -> [u8; 4] {
+    tonemap_linear_rgb_to_srgb_bgra_with_lut(r, g, b, srgb_lut())
+}
+
+#[inline]
+fn tonemap_linear_rgb_to_srgb_bgra_with_lut(
+    r: f32,
+    g: f32,
+    b: f32,
+    lut: &[u8; 4097],
+) -> [u8; 4] {
     let mut r = sanitize_hdr_channel(r);
     let mut g = sanitize_hdr_channel(g);
     let mut b = sanitize_hdr_channel(b);
@@ -327,7 +338,6 @@ pub fn tonemap_linear_rgb_to_srgb_bgra(r: f32, g: f32, b: f32) -> [u8; 4] {
         b *= scale;
     }
 
-    let lut = srgb_lut();
     let to_u8 = |v: f32| -> u8 {
         if v <= 0.0 {
             0
@@ -363,17 +373,21 @@ pub fn scrgb_f16_to_sdr_bgra(
     }
 
     let inv_white = 1.0 / sdr_white_scale.clamp(0.5, 20.0);
-    for y in 0..h {
-        let src_row = &src[y * src_stride..y * src_stride + w * 8];
-        let dst_row = &mut dst[y * dst_stride..y * dst_stride + dst_stride];
-        for (px_in, px_out) in src_row.chunks_exact(8).zip(dst_row.chunks_exact_mut(4)) {
-            let r = f16_to_f32(u16::from_le_bytes([px_in[0], px_in[1]])) * inv_white;
-            let g = f16_to_f32(u16::from_le_bytes([px_in[2], px_in[3]])) * inv_white;
-            let b = f16_to_f32(u16::from_le_bytes([px_in[4], px_in[5]])) * inv_white;
-            let bgra = tonemap_linear_rgb_to_srgb_bgra(r, g, b);
-            px_out.copy_from_slice(&bgra);
-        }
-    }
+    let lut = srgb_lut();
+    // HDR desktop tone mapping is embarrassingly parallel across rows; at 4K it is the dominant
+    // capture-thread cost, so spread it over the CPU's cores instead of stalling a single thread.
+    dst.par_chunks_mut(dst_stride)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let src_row = &src[y * src_stride..y * src_stride + w * 8];
+            for (px_in, px_out) in src_row.chunks_exact(8).zip(dst_row.chunks_exact_mut(4)) {
+                let r = f16_to_f32(u16::from_le_bytes([px_in[0], px_in[1]])) * inv_white;
+                let g = f16_to_f32(u16::from_le_bytes([px_in[2], px_in[3]])) * inv_white;
+                let b = f16_to_f32(u16::from_le_bytes([px_in[4], px_in[5]])) * inv_white;
+                let bgra = tonemap_linear_rgb_to_srgb_bgra_with_lut(r, g, b, lut);
+                px_out.copy_from_slice(&bgra);
+            }
+        });
 
     dst_stride
 }
@@ -406,24 +420,25 @@ pub fn rgb10a2_pq_to_sdr_bgra(
         pq_full_10bit_nits_lut()
     };
     let inv_white_nits = 1.0 / sdr_white_nits.clamp(40.0, 1600.0);
+    let lut = srgb_lut();
+    dst.par_chunks_mut(dst_stride)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let src_row = &src[y * src_stride..y * src_stride + w * 4];
+            for (px_in, px_out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let word = u32::from_le_bytes([px_in[0], px_in[1], px_in[2], px_in[3]]);
+                let r10 = (word & 0x3FF) as usize;
+                let g10 = ((word >> 10) & 0x3FF) as usize;
+                let b10 = ((word >> 20) & 0x3FF) as usize;
 
-    for y in 0..h {
-        let src_row = &src[y * src_stride..y * src_stride + w * 4];
-        let dst_row = &mut dst[y * dst_stride..y * dst_stride + dst_stride];
-        for (px_in, px_out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-            let word = u32::from_le_bytes([px_in[0], px_in[1], px_in[2], px_in[3]]);
-            let r10 = (word & 0x3FF) as usize;
-            let g10 = ((word >> 10) & 0x3FF) as usize;
-            let b10 = ((word >> 20) & 0x3FF) as usize;
-
-            let r2020 = pq_lut[r10] * inv_white_nits;
-            let g2020 = pq_lut[g10] * inv_white_nits;
-            let b2020 = pq_lut[b10] * inv_white_nits;
-            let (r709, g709, b709) = bt2020_to_bt709_linear(r2020, g2020, b2020);
-            let bgra = tonemap_linear_rgb_to_srgb_bgra(r709, g709, b709);
-            px_out.copy_from_slice(&bgra);
-        }
-    }
+                let r2020 = pq_lut[r10] * inv_white_nits;
+                let g2020 = pq_lut[g10] * inv_white_nits;
+                let b2020 = pq_lut[b10] * inv_white_nits;
+                let (r709, g709, b709) = bt2020_to_bt709_linear(r2020, g2020, b2020);
+                let bgra = tonemap_linear_rgb_to_srgb_bgra_with_lut(r709, g709, b709, lut);
+                px_out.copy_from_slice(&bgra);
+            }
+        });
 
     dst_stride
 }
@@ -448,20 +463,21 @@ pub fn rgb10a2_sdr_to_bgra(
         return dst_stride;
     }
 
-    for y in 0..h {
-        let src_row = &src[y * src_stride..y * src_stride + w * 4];
-        let dst_row = &mut dst[y * dst_stride..y * dst_stride + dst_stride];
-        for (px_in, px_out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-            let word = u32::from_le_bytes([px_in[0], px_in[1], px_in[2], px_in[3]]);
-            let r10 = word & 0x3FF;
-            let g10 = (word >> 10) & 0x3FF;
-            let b10 = (word >> 20) & 0x3FF;
-            px_out[0] = ((b10 * 255 + 511) / 1023) as u8;
-            px_out[1] = ((g10 * 255 + 511) / 1023) as u8;
-            px_out[2] = ((r10 * 255 + 511) / 1023) as u8;
-            px_out[3] = 255;
-        }
-    }
+    dst.par_chunks_mut(dst_stride)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let src_row = &src[y * src_stride..y * src_stride + w * 4];
+            for (px_in, px_out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                let word = u32::from_le_bytes([px_in[0], px_in[1], px_in[2], px_in[3]]);
+                let r10 = word & 0x3FF;
+                let g10 = (word >> 10) & 0x3FF;
+                let b10 = (word >> 20) & 0x3FF;
+                px_out[0] = ((b10 * 255 + 511) / 1023) as u8;
+                px_out[1] = ((g10 * 255 + 511) / 1023) as u8;
+                px_out[2] = ((r10 * 255 + 511) / 1023) as u8;
+                px_out[3] = 255;
+            }
+        });
 
     dst_stride
 }
@@ -485,16 +501,17 @@ pub fn rgba8_to_bgra8(
         return dst_stride;
     }
 
-    for y in 0..h {
-        let src_row = &src[y * src_stride..y * src_stride + w * 4];
-        let dst_row = &mut dst[y * dst_stride..y * dst_stride + dst_stride];
-        for (px_in, px_out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
-            px_out[0] = px_in[2];
-            px_out[1] = px_in[1];
-            px_out[2] = px_in[0];
-            px_out[3] = 255;
-        }
-    }
+    dst.par_chunks_mut(dst_stride)
+        .enumerate()
+        .for_each(|(y, dst_row)| {
+            let src_row = &src[y * src_stride..y * src_stride + w * 4];
+            for (px_in, px_out) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                px_out[0] = px_in[2];
+                px_out[1] = px_in[1];
+                px_out[2] = px_in[0];
+                px_out[3] = 255;
+            }
+        });
 
     dst_stride
 }
@@ -752,5 +769,43 @@ mod tests {
         let mut rgba_out = Vec::new();
         assert_eq!(rgba8_to_bgra8(&[240, 120, 30, 200], 1, 1, 4, &mut rgba_out), 4);
         assert_eq!(rgba_out, vec![30, 120, 240, 255]);
+    }
+
+    #[test]
+    fn parallel_hdr_row_conversion_preserves_every_row_with_padded_stride() {
+        let w = 16u32;
+        let h = 8u32;
+        let sdr_scale = 2.5f32;
+        let src_stride = (w as usize) * 8 + 16;
+        let mut src = vec![0u8; src_stride * (h as usize)];
+        for y in 0..h as usize {
+            let linear = (y as f32 + 1.0) * 0.1 * sdr_scale;
+            for x in 0..w as usize {
+                let off = y * src_stride + x * 8;
+                for (i, c) in [linear, linear, linear, 1.0f32].iter().enumerate() {
+                    let bits = f32_to_f16_bits(*c).to_le_bytes();
+                    src[off + i * 2] = bits[0];
+                    src[off + i * 2 + 1] = bits[1];
+                }
+            }
+        }
+
+        let mut dst = Vec::new();
+        let dst_stride = scrgb_f16_to_sdr_bgra(&src, w, h, src_stride, sdr_scale, &mut dst);
+        assert_eq!(dst_stride, (w as usize) * 4);
+
+        let mut previous = 0u8;
+        for y in 0..h as usize {
+            let row = &dst[y * dst_stride..(y + 1) * dst_stride];
+            let first = [row[0], row[1], row[2], row[3]];
+            assert_eq!(first[0], first[1]);
+            assert_eq!(first[1], first[2]);
+            assert_eq!(first[3], 255);
+            assert!(first[2] > previous, "row {y} should be brighter than row {}", y - 1);
+            previous = first[2];
+            for x in 1..w as usize {
+                assert_eq!(&row[x * 4..x * 4 + 4], &first);
+            }
+        }
     }
 }
