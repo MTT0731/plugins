@@ -1643,6 +1643,26 @@ fn send_inputs(inputs: &[INPUT]) {
     }
 }
 
+/// Wakes a sleeping display by injecting a tiny relative mouse movement and moving it back.
+/// `SetThreadExecutionState(ES_DISPLAY_REQUIRED)` does not reliably wake a monitor that is already
+/// off; a real input event does, while the two-pixel round trip leaves the cursor in place.
+fn wake_display() {
+    send_inputs(&[
+        mouse_input(2, 0, 0, MOUSEEVENTF_MOVE),
+        mouse_input(-2, 0, 0, MOUSEEVENTF_MOVE),
+    ]);
+}
+
+fn maybe_wake_display(last_attempt: &mut Option<Instant>) {
+    let should_wake = last_attempt
+        .map(|t| t.elapsed() >= Duration::from_secs(1))
+        .unwrap_or(true);
+    if should_wake {
+        wake_display();
+        *last_attempt = Some(Instant::now());
+    }
+}
+
 /// Production Windows native backend.
 pub struct WindowsBackend {
     self_elevated: bool,
@@ -1758,8 +1778,11 @@ impl PlatformBackend for WindowsBackend {
                 let _ = unsafe {
                     SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
                 };
+                let capture_started = Instant::now();
                 let mut last_open_err_log: Option<Instant> = None;
                 let mut last_blocked_event: Option<Instant> = None;
+                let mut saw_frame = false;
+                let mut last_wake_attempt: Option<Instant> = None;
                 let mut dup: Option<DxgiDupSession> = match DxgiDupSession::open(display_id) {
                     Ok(s) => Some(s),
                     Err(err) => {
@@ -1812,6 +1835,7 @@ impl PlatformBackend for WindowsBackend {
                         };
                         next_due = Instant::now();
                         if dup.is_none() {
+                            maybe_wake_display(&mut last_wake_attempt);
                             if last_blocked_event
                                 .map_or(true, |t| t.elapsed() >= BLOCKED_EVENT_INTERVAL)
                             {
@@ -1875,17 +1899,28 @@ impl PlatformBackend for WindowsBackend {
                                     );
                                 }
                                 if let Some(frame) = outcome.frame {
+                                    saw_frame = true;
                                     let now = Instant::now();
                                     next_due = (next_due + frame_interval).max(now);
                                     let _ = tx.try_send(CaptureEvent::Frame(frame));
+                                } else if !saw_frame
+                                    && capture_started.elapsed() >= Duration::from_millis(800)
+                                {
+                                    // A sleeping display makes AcquireNextFrame time out forever
+                                    // (or fail to open) without producing a first frame. Nudge the
+                                    // display awake so the viewer does not wait for a first frame
+                                    // that never arrives.
+                                    maybe_wake_display(&mut last_wake_attempt);
                                 }
                             }
                             Err(err) if err.code() == DXGI_ERROR_ACCESS_LOST => {
                                 dup = None;
+                                maybe_wake_display(&mut last_wake_attempt);
                                 std::thread::sleep(Duration::from_millis(120));
                             }
                             Err(_) => {
                                 dup = None;
+                                maybe_wake_display(&mut last_wake_attempt);
                                 std::thread::sleep(Duration::from_millis(200));
                             }
                         }
