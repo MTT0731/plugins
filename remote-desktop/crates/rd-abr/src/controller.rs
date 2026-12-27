@@ -6,8 +6,9 @@
 //!   reference chain remains intact.
 //! - IDR keyframes are ONLY generated for: session start/unpause, display/resolution reconfigure,
 //!   explicit viewer `requestKeyframe`, or an actual post-encode drop.
-//! - Congestion is detected via queueing delay (`rtt - min_rtt_10s > 60 ms`) rather than a fixed
-//!   absolute RTT ceiling, preserving full throughput on high-RTT high-bandwidth links.
+//! - Congestion is detected via a standing-queue check (the fastest of the latest RTT samples staying
+//!   above the baseline) rather than reacting to every single jitter spike. Jittery links get a wider
+//!   in-flight window and a jitter-aware bitrate cap so 4K frames are not dropped during RTT spikes.
 //! - Slow viewer decoding (`decodeMs`) only adjusts target resolution cap and NEVER collapses bitrate.
 
 use crate::preset::{preset_profile_for, QualityProfile};
@@ -22,7 +23,7 @@ pub const MIN_IN_FLIGHT_FRAMES: usize = 4;
 /// Most media frames that may be unacknowledged at once, however long the round trip is.
 pub const MAX_IN_FLIGHT_FRAMES: usize = 32;
 
-/// Target queue allowance added to `min_rtt` when computing the byte-level in-flight window.
+/// Target queue allowance added to the recent p90 RTT when computing the in-flight window.
 pub const TARGET_QUEUE_MS: f64 = 40.0;
 
 /// Queueing delay (`rtt - min_rtt_10s`) threshold that signals network congestion.
@@ -49,6 +50,8 @@ const DECODE_STEP_UP_COOLDOWN: Duration = Duration::from_secs(5);
 const CONGESTION_STEP_COOLDOWN: Duration = Duration::from_millis(300);
 const RECOVERY_STEP_COOLDOWN: Duration = Duration::from_millis(800);
 const RECOVERY_HEALTHY_STREAK: u32 = 10;
+/// Queue delay below which recovery may step the bitrate back up; tolerates normal Wi-Fi jitter.
+const RECOVERY_QUEUE_DELAY_MS: f64 = 45.0;
 const MAX_ACTIVE_SEND_GAP: Duration = Duration::from_millis(250);
 const KEYFRAME_RATE_WINDOW: Duration = Duration::from_secs(60);
 /// Latest round trips checked for a standing queue.
@@ -264,11 +267,51 @@ impl AbrController {
         if self.queue_stands() {
             return MIN_IN_FLIGHT_FRAMES;
         }
-        let window_secs = (self.base_rtt_ms + TARGET_QUEUE_MS) / 1000.0;
+        let window_secs = (self.recent_rtt_p90_ms() + TARGET_QUEUE_MS) / 1000.0;
         let frames = (self.target_fps as f64 * window_secs).ceil() as usize;
         frames
             .min(self.opened_frames)
             .clamp(MIN_IN_FLIGHT_FRAMES, MAX_IN_FLIGHT_FRAMES)
+    }
+
+    /// 90th percentile of the most recent RTT samples. Using a high percentile instead of the
+    /// 10-second minimum keeps the in-flight window large enough to ride out Wi-Fi jitter without
+    /// capping throughput at `window / jitter_spike_rtt` and dropping frames during every spike.
+    fn recent_rtt_p90_ms(&self) -> f64 {
+        let mut recent = [0.0_f64; 32];
+        let mut len = 0;
+        for &(_, rtt) in self.rtt_window.iter().rev().take(32) {
+            recent[len] = rtt;
+            len += 1;
+        }
+        if len < 4 {
+            let fallback = self.base_rtt_ms.max(self.min_rtt_ms);
+            return if fallback > 0.0 { fallback } else { 30.0 };
+        }
+        recent[..len].sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let idx = (((len - 1) as f64) * 0.9).round() as usize;
+        recent[idx]
+    }
+
+    /// On a jittery link (e.g. Wi-Fi), cap the target bitrate so 4K frames stay small enough that
+    /// the in-flight window can absorb RTT spikes without dropping frames. A stable link keeps the
+    /// full profile bitrate.
+    fn jitter_bitrate_cap_bps(&self) -> Option<f64> {
+        if self.rtt_window.len() < 8 {
+            return None;
+        }
+        let p90 = self.recent_rtt_p90_ms();
+        let base = if self.base_rtt_ms > 0.0 {
+            self.base_rtt_ms
+        } else {
+            p90
+        };
+        let jitter = (p90 - base).max(0.0);
+        if jitter <= 15.0 {
+            return None;
+        }
+        let factor = (1.0 - (jitter - 15.0) / 60.0).clamp(0.35, 1.0);
+        Some(self.profile.max_bitrate_bps as f64 * factor)
     }
 
     /// Whether even the fastest of the latest round trips was slow. A lost packet holds up only
@@ -293,17 +336,14 @@ impl AbrController {
             .saturating_duration_since(oldest.sent_at)
             .as_secs_f64()
             * 1000.0;
-        self.min_rtt_ms > 0.0 && waited_ms > self.min_rtt_ms + QUEUE_DELAY_CONGESTION_MS
+        let baseline_rtt = self.ewma_rtt_ms.max(self.min_rtt_ms);
+        baseline_rtt > 0.0 && waited_ms > baseline_rtt + QUEUE_DELAY_CONGESTION_MS
     }
 
-    /// Computes the byte-level in-flight window: `BWE * (min_rtt + 40 ms)`, clamped above a safe floor.
+    /// Computes the byte-level in-flight window: `BWE * (recent_p90_rtt + 40 ms)`, clamped above
+    /// a safe floor.
     pub fn in_flight_byte_budget(&self) -> u32 {
-        let base_rtt_ms = if self.min_rtt_ms > 0.0 && self.min_rtt_ms.is_finite() {
-            self.min_rtt_ms
-        } else {
-            30.0
-        };
-        let window_secs = (base_rtt_ms + TARGET_QUEUE_MS) / 1000.0;
+        let window_secs = (self.recent_rtt_p90_ms() + TARGET_QUEUE_MS) / 1000.0;
         let budget = ((self.estimated_bwe_bps / 8.0) * window_secs).round();
         if !budget.is_finite() || budget <= 0.0 {
             return MIN_IN_FLIGHT_BUDGET_BYTES;
@@ -406,7 +446,7 @@ impl AbrController {
             self.dropped_frames += 1;
             // Notice: NEVER set `pending_idr_reason` here — pre-encode skip does not break DPB!
             // A full frame window alone is no congestion: on a long link the acks are on their way.
-            if byte_budget_hit || self.oldest_ack_overdue(now) {
+            if self.oldest_ack_overdue(now) || self.queue_stands() {
                 self.healthy_acks_streak = 0;
                 self.step_down_on_congestion(now, None);
             }
@@ -556,9 +596,18 @@ impl AbrController {
 
         // 2. Network congestion / BWE adaptation driven strictly by queueing delay + delivery rate.
         let delay_trend_ms = self.queue_delay_trend_ms();
-        let congested = sample_queue_delay_ms > QUEUE_DELAY_CONGESTION_MS
-            || self.queue_delay_ms > QUEUE_DELAY_CONGESTION_MS
-            || (self.queue_delay_ms > 35.0 && delay_trend_ms > 15.0);
+        // Use the standing-queue detector (fastest of the latest RTT samples) rather than a
+        // single sample spike: jittery Wi-Fi links routinely produce isolated 60-100 ms RTT
+        // spikes while the link is not congested. Reacting to every spike ratchets the encoder
+        // down to min bitrate / min FPS and never recovers while the jitter persists.
+        let congested = if self.rtt_window.len() < 8 {
+            // Warm-up: react quickly to the first few RTT samples before a window exists.
+            sample_queue_delay_ms > QUEUE_DELAY_CONGESTION_MS
+        } else {
+            self.queue_stands()
+                || self.queue_delay_ms > QUEUE_DELAY_CONGESTION_MS
+                || (self.queue_delay_ms > 40.0 && delay_trend_ms > 20.0)
+        };
 
         if congested {
             self.healthy_acks_streak = 0;
@@ -573,11 +622,22 @@ impl AbrController {
                     self.adjust_bwe_smoothly(measured, now);
                 }
             }
+            // Gently pull BWE down when measured link jitter makes the current bitrate too
+            // aggressive for the in-flight window.
+            if let Some(cap_bps) = self.jitter_bitrate_cap_bps() {
+                let cap_bwe = cap_bps / TARGET_BWE_UTILIZATION;
+                if self.estimated_bwe_bps > cap_bwe
+                    && now.saturating_duration_since(self.last_bitrate_step_at)
+                        >= CONGESTION_STEP_COOLDOWN
+                {
+                    self.adjust_bwe_smoothly(cap_bwe, now);
+                }
+            }
 
             self.opened_frames = (self.opened_frames + 1).min(MAX_IN_FLIGHT_FRAMES);
             self.healthy_acks_streak = self.healthy_acks_streak.saturating_add(1);
             if self.healthy_acks_streak >= RECOVERY_HEALTHY_STREAK
-                && self.queue_delay_ms < 25.0
+                && self.queue_delay_ms < RECOVERY_QUEUE_DELAY_MS
                 && now.saturating_duration_since(self.last_bitrate_step_at) >= RECOVERY_STEP_COOLDOWN
             {
                 self.step_up_on_recovery(now);
@@ -736,7 +796,10 @@ impl AbrController {
     fn adjust_bwe_smoothly(&mut self, desired_bwe_bps: f64, now: Instant) {
         self.last_bitrate_step_at = now;
         let min_bwe = (self.profile.min_bitrate_bps as f64) / TARGET_BWE_UTILIZATION;
-        let max_bwe = (self.profile.max_bitrate_bps as f64) / TARGET_BWE_UTILIZATION;
+        let mut max_bwe = (self.profile.max_bitrate_bps as f64) / TARGET_BWE_UTILIZATION;
+        if let Some(cap_bps) = self.jitter_bitrate_cap_bps() {
+            max_bwe = max_bwe.min(cap_bps / TARGET_BWE_UTILIZATION);
+        }
         let clamped_desired = desired_bwe_bps.clamp(min_bwe, max_bwe);
 
         let low_bound = self.estimated_bwe_bps * (1.0 - MAX_BITRATE_RAMP_FRACTION);
@@ -773,7 +836,8 @@ impl AbrController {
         };
         self.adjust_bwe_smoothly(target_bwe, now);
 
-        if self.target_bitrate_bps <= self.profile.min_bitrate_bps + 200_000 {
+        let sustained_queue = self.queue_stands() || self.queue_delay_ms > QUEUE_DELAY_CONGESTION_MS;
+        if sustained_queue && self.target_bitrate_bps <= self.profile.min_bitrate_bps + 200_000 {
             self.target_fps = self.target_fps.saturating_sub(5).max(self.profile.min_fps);
         }
         if self.jpeg_quality > 45 {
@@ -1065,6 +1129,62 @@ mod tests {
         let mut abr = direct_auto();
         let run = run_link(&mut abr, 10.0, 100e6, |_| false);
         assert!(run.fps > 55.0, "got {} fps", run.fps);
+        assert_eq!(abr.in_flight_frame_limit(), MIN_IN_FLIGHT_FRAMES);
+    }
+
+    #[test]
+    fn jittery_link_keeps_full_frame_rate_and_widens_in_flight_window() {
+        let mut abr = direct_auto();
+        let t0 = Instant::now();
+        for i in 0..240u64 {
+            let send = t0 + Duration::from_micros(i * 16_667);
+            let rtt_ms = if i % 2 == 0 { 5.0 } else { 70.0 };
+            let seq = abr.alloc_seq();
+            abr.on_media_frame_sent(seq, 20_000, i == 0, i == 0, send);
+            abr.on_ack_sample(
+                AckSample {
+                    seq,
+                    decode_ms: Some(3.0),
+                    recv_at_us: Some(i * 16_667 + 1_000),
+                    bytes: Some(20_000),
+                },
+                send + Duration::from_secs_f64(rtt_ms / 1000.0),
+            );
+        }
+
+        // Jitter is absorbed by the wider in-flight window and a jitter-aware bitrate cap, not by
+        // collapsing the target frame rate to min_fps.
+        assert_eq!(abr.target_fps(), 60);
+        assert!(
+            abr.target_bitrate_bps() >= 6_000_000,
+            "jitter cap should settle above min bitrate, got {}",
+            abr.target_bitrate_bps()
+        );
+        assert!(abr.target_bitrate_bps() < 10_000_000);
+        assert!(abr.in_flight_frame_limit() > MIN_IN_FLIGHT_FRAMES);
+    }
+
+    #[test]
+    fn stable_link_keeps_full_bitrate_and_four_frame_window() {
+        let mut abr = direct_auto();
+        let t0 = Instant::now();
+        for i in 0..120u64 {
+            let send = t0 + Duration::from_micros(i * 16_667);
+            let seq = abr.alloc_seq();
+            abr.on_media_frame_sent(seq, 20_000, i == 0, i == 0, send);
+            abr.on_ack_sample(
+                AckSample {
+                    seq,
+                    decode_ms: Some(3.0),
+                    recv_at_us: Some(i * 16_667 + 1_000),
+                    bytes: Some(20_000),
+                },
+                send + Duration::from_millis(5),
+            );
+        }
+
+        assert_eq!(abr.target_fps(), 60);
+        assert!(abr.target_bitrate_bps() >= 10_000_000);
         assert_eq!(abr.in_flight_frame_limit(), MIN_IN_FLIGHT_FRAMES);
     }
 
